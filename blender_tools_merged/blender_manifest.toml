@@ -1,0 +1,35 @@
+schema_version = "1.0.0"
+
+id      = "blender_tools_merged"
+name    = "All-in-One 3D Tools"
+version = "1.16.3"
+tagline = "Wireframe, UV Mesh, Lattice, Loop Reducer, Thread, Hole Maker"
+
+maintainer = "Custom"
+type       = "add-on"
+
+blender_version_min = "5.1.0"
+
+license = ["SPDX:GPL-3.0-or-later"]
+
+# Loop Reducer feature vendored from Habdorn/HABD-Loop-Reducer (GPL-3.0-or-later)
+# https://github.com/Habdorn/HABD-Loop-Reducer — see LOOP_REDUCER_LICENSE.txt
+#
+# Polycount header counters + Check Objects/Facet Ratio vendored from
+# ilumetric/Poly_Source (GPL-3.0-or-later)
+# https://github.com/ilumetric/Poly_Source — see POLY_SOURCE_LICENSE.txt
+#
+# The Interior Faces check of the Check Objects overlay is inspired by
+# Mesh Check GPU edition by Jeremy Legigan (Pistiwique), GPL-3.0-or-later,
+# and reimplemented on bmesh — see POLY_SOURCE_LICENSE.txt
+
+# Hole Maker: the idea (holes with optional countersink at selected vertices) comes
+# from the add-on "Hole Maker" by Tiemen Blankert; the code here is a new
+# implementation on bmesh and shares none of the original.
+
+# Add Thread: the idea (a thread built from a cylindrical quad selection, with
+# Threads / Depth / Fade / flank parameters) comes from the "Add Thread" operator
+# of MACHIN3tools (GPL-3.0-or-later); the code here is a new implementation.
+
+[permissions]
+# Không cần quyền đặc biệt

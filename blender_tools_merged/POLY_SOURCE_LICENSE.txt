@@ -1,0 +1,47 @@
+Poly Source header attribution
+===============================
+
+The files `ps_mesh_check.py`, `ps_utils.py`, and the icons `ps_ngon.png`,
+`ps_quad.png`, `ps_tris.png`, `ps_check.png` are vendored (with only import
+paths adjusted) from:
+
+    ilumetric/Poly_Source
+    https://github.com/ilumetric/Poly_Source
+    Author: Max Derksen
+    License: SPDX GPL-3.0-or-later
+
+Only the "Polycount counters" (header N-gon/Quad/Tris counters with
+click-to-select), "Check Objects" popover (topology diagnostics), and
+"Facet Ratio" estimate were merged into this add-on. Unrelated Poly Source
+features (unit grid overlay, boolean tool buttons, color randomizer, camera
+sync, edge decal, envira grid, wire-for-selected, cylinder optimizer, etc.)
+were intentionally left out.
+
+For the full text of the GNU General Public License v3.0, see
+LOOP_REDUCER_LICENSE.txt in this same directory (same license, bundled once).
+
+Additions made in this add-on
+-----------------------------
+
+On top of the vendored Poly Source code, the Check Objects overlay gained an
+"Interior Faces" check (ps_interior.py), a "Show Hidden" draw pass and a
+configurable polygon limit.
+
+The Interior Faces check follows the approach of the "Interior faces" check of
+Mesh Check GPU edition:
+
+    Mesh Check GPU edition
+    Copyright (C) 2018-2026 Jeremy Legigan (Pistiwique)
+    License: SPDX GPL-3.0-or-later
+
+namely: group faces into regions through manifold edges, keep only the regions
+touching a crowded edge, and judge each by ray casts from both sides of a few
+of its faces. It is reimplemented on bmesh rather than copied (Mesh Check works
+on numpy arrays), and the rest of Mesh Check was not merged. Mesh Check GPU
+edition is distributed by its author on SuperHive and Gumroad; if you find it
+useful, consider supporting it.
+
+---
+v1.13.0: ps_analysis.py is an original numpy reimplementation of the Check Objects
+analysis (flat foreach_get tables, corner-component grouping); the bmesh path remains
+for Edit Mode. Ideas (numpy tables) inspired by Mesh Check GPU edition (Pistiwique, GPL-3.0-or-later).
