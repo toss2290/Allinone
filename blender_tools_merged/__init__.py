@@ -29,7 +29,7 @@ Compatible with: Blender 5.1+
 bl_info = {
     "name": "All-in-One Tools",
     "author": "All-in-One Tools",
-    "version": (1, 17, 0),
+    "version": (1, 17, 1),
     "blender": (5, 1, 0),
     "location": "View3D > Sidebar > All-in-One Tools  |  UV Editor > Sidebar > UV Mesh  |  "
                 "Object > Transform menu (Pivot Tools)  |  Edit Mode > Edge menu (Edge Selection Tools)  |  "
@@ -94,13 +94,12 @@ def _get_ps_icon_ids(*keys):
 #  UV Island utilities  (shared by UV Mesh Creator & Material from Seams)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def get_uv_islands_from_bm(bm, uv_layer, faces=None, eps=1e-6):
+def get_uv_islands_from_bm(bm, uv_layer):
     """
     Return a list of face groups, grouped by UV island.
-    Uses 3D face selection (BMLoopUV.select was removed in Blender 4.1+)
-    unless an explicit list of faces is given.
+    Uses 3D face selection (BMLoopUV.select was removed in Blender 4.1+).
     """
-    selected_faces = [f for f in bm.faces if f.select] if faces is None else list(faces)
+    selected_faces = [f for f in bm.faces if f.select]
     if not selected_faces:
         return []
 
@@ -133,6 +132,7 @@ def get_uv_islands_from_bm(bm, uv_layer, faces=None, eps=1e-6):
             face_uv_cache[face] = cached
         return cached
 
+    EPS = 1e-6
     for face in selected_faces:
         fi = face_to_id[face]
         f_uvs = face_uvs(face)
@@ -143,7 +143,7 @@ def get_uv_islands_from_bm(bm, uv_layer, faces=None, eps=1e-6):
                 a_uvs = face_uvs(adj_face)
                 shared = [v for v in edge.verts if v in f_uvs and v in a_uvs]
                 if shared and all(
-                    (f_uvs[v] - a_uvs[v]).length < eps for v in shared
+                    (f_uvs[v] - a_uvs[v]).length < EPS for v in shared
                 ):
                     union(fi, face_to_id[adj_face])
 
@@ -1209,49 +1209,77 @@ def edge_select_menu_draw(self, context):
 UV_CONNECT_LIMIT = 1e-4
 
 
-def _uv_edge_is_split(edge, uv_layer, faces):
-    """True if the faces (from `faces`) sharing this edge disagree on its UVs."""
-    loops = [loop for loop in edge.link_loops if loop.face in faces]
-    if len(loops) < 2:
-        return False
+def _uv_connected(uv_a, uv_b):
+    return (uv_a - uv_b).length < UV_CONNECT_LIMIT
 
+
+def _uv_edge_is_split(edge, uv_layer):
+    """True if the faces sharing this edge disagree on its UVs."""
     def uv_by_vert(loop):
         return {l.vert: l[uv_layer].uv for l in (loop, loop.link_loop_next)}
 
+    loops = edge.link_loops
+    if len(loops) < 2:
+        return False
     first = uv_by_vert(loops[0])
     for loop in loops[1:]:
         other = uv_by_vert(loop)
-        if any((first[v] - other[v]).length >= UV_CONNECT_LIMIT for v in edge.verts):
+        if not all(_uv_connected(first[v], other[v]) for v in edge.verts):
             return True
     return False
 
 
+def _uv_island_ids(bm, uv_layer):
+    """
+    Map each face to a UV island id. Like Blender's UV "Select Linked" (which
+    TexTools relies on), faces are linked when they share a UV vertex, so
+    shells touching at a single point count as one island.
+    """
+    parent = {f: f for f in bm.faces}
+
+    def find(face):
+        while parent[face] is not face:
+            parent[face] = parent[parent[face]]
+            face = parent[face]
+        return face
+
+    for vert in bm.verts:
+        pending = list(vert.link_loops)
+        while pending:
+            base = pending.pop()
+            rest = []
+            for loop in pending:
+                if _uv_connected(base[uv_layer].uv, loop[uv_layer].uv):
+                    parent[find(loop.face)] = find(base.face)
+                else:
+                    rest.append(loop)
+            pending = rest
+
+    return {f: find(f) for f in bm.faces}
+
+
 def _smooth_uv_islands_bm(bm, soft_self_border):
     """
-    Shade all visible faces smooth and mark UV island borders as sharp.
-    Selection is left untouched. Returns the number of sharp edges.
+    Shade all visible faces smooth and mark UV island borders as sharp on their
+    edges. UV borders and islands are evaluated on the whole mesh, so hiding
+    faces does not change the result. Selection is left untouched.
+    Returns the number of sharp edges among the processed ones.
     """
     uv_layer = bm.loops.layers.uv.verify()
     faces = [f for f in bm.faces if not f.hide]
-    face_set = set(faces)
     edges = {e for f in faces for e in f.edges}
 
     for face in faces:
         face.smooth = True
     for edge in edges:
-        edge.smooth = not _uv_edge_is_split(edge, uv_layer, face_set)
+        edge.smooth = not _uv_edge_is_split(edge, uv_layer)
 
     # An island that has a UV seam to itself (e.g. the side of an unrolled
     # cylinder) does not need a sharp edge there for normal map baking.
     if soft_self_border:
-        island_of = {}
-        islands = get_uv_islands_from_bm(bm, uv_layer, faces, UV_CONNECT_LIMIT)
-        for index, island in enumerate(islands):
-            for face in island:
-                island_of[face] = index
+        island_of = _uv_island_ids(bm, uv_layer)
         for edge in edges:
-            ids = {island_of.get(f) for f in edge.link_faces}
-            if len(ids) == 1:
+            if len({island_of[f] for f in edge.link_faces}) == 1:
                 edge.smooth = True
 
     return sum(1 for e in edges if not e.smooth)
@@ -1276,10 +1304,12 @@ class UVSMOOTH_OT_from_islands(bpy.types.Operator):
 
     def execute(self, context):
         active = context.active_object
+        # Same rule as TexTools: the selected meshes, or the active one if none
         if active.mode == 'EDIT':
-            candidates = context.objects_in_mode_unique_data
+            pool = [o for o in context.objects_in_mode if o.select_get()]
         else:
-            candidates = [active, *context.selected_objects]
+            pool = context.selected_objects
+        candidates = [o for o in pool if o.type == 'MESH'] or [active]
 
         # One entry per mesh datablock, so linked duplicates are processed once
         targets = {}

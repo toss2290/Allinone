@@ -2,7 +2,7 @@ schema_version = "1.0.0"
 
 id      = "blender_tools_merged"
 name    = "All-in-One 3D Tools"
-version = "1.17.0"
+version = "1.17.1"
 tagline = "Wireframe, UV Mesh, Lattice, UV Smoothing, Thread, Hole Maker"
 
 maintainer = "Custom"
