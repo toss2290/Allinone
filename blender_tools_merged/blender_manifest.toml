@@ -2,8 +2,8 @@ schema_version = "1.0.0"
 
 id      = "blender_tools_merged"
 name    = "All-in-One 3D Tools"
-version = "1.16.3"
-tagline = "Wireframe, UV Mesh, Lattice, Loop Reducer, Thread, Hole Maker"
+version = "1.17.0"
+tagline = "Wireframe, UV Mesh, Lattice, UV Smoothing, Thread, Hole Maker"
 
 maintainer = "Custom"
 type       = "add-on"
@@ -12,8 +12,8 @@ blender_version_min = "5.1.0"
 
 license = ["SPDX:GPL-3.0-or-later"]
 
-# Loop Reducer feature vendored from Habdorn/HABD-Loop-Reducer (GPL-3.0-or-later)
-# https://github.com/Habdorn/HABD-Loop-Reducer — see LOOP_REDUCER_LICENSE.txt
+# UV Smoothing ported from the "Sharp edges from Islands" operator of TexTools
+# (GPL-3.0-or-later) — full license text in GPL-3.0.txt
 #
 # Polycount header counters + Check Objects/Facet Ratio vendored from
 # ilumetric/Poly_Source (GPL-3.0-or-later)

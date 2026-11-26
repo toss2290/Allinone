@@ -8,9 +8,8 @@ Merged from 7 tools:
   5. Pivot Tools (set origin to selection)
   6. Edge Selection Tools (Edge Ring -> Checker Deselect -> Edge Loops, for
      selecting alternating loops around a tube in one click)
-  7. Loop Reducer (controlled loop/segment reduction & increase for straight
-     cylinders, curved tubes, and profile bands — vendored from
-     Habdorn/HABD-Loop-Reducer, GPL-3.0-or-later)
+  7. UV Smoothing (smooth shading + sharp edges on UV island borders —
+     ported from TexTools, GPL-3.0-or-later)
   8. Poly Source header counters + Check Objects (N-gon/Quad/Tris counters in
      the Top Bar / Viewport / Tool Header with click-to-select, plus a
      Check Objects popover with topology diagnostics and Facet Ratio —
@@ -30,7 +29,7 @@ Compatible with: Blender 5.1+
 bl_info = {
     "name": "All-in-One Tools",
     "author": "All-in-One Tools",
-    "version": (1, 16, 3),
+    "version": (1, 17, 0),
     "blender": (5, 1, 0),
     "location": "View3D > Sidebar > All-in-One Tools  |  UV Editor > Sidebar > UV Mesh  |  "
                 "Object > Transform menu (Pivot Tools)  |  Edit Mode > Edge menu (Edge Selection Tools)  |  "
@@ -54,14 +53,6 @@ from bpy.props import (
     BoolProperty, EnumProperty, IntProperty, StringProperty,
     FloatProperty, FloatVectorProperty,
 )
-
-from .habd_loop_reducer_operators import (
-    HABD_OT_detect_segments,
-    HABD_OT_analyze_curved_tube,
-    HABD_OT_analyze_profile,
-    HABD_OT_reduce_loops,
-)
-from .habd_loop_reducer_utils import is_valid_edit_mesh_context
 
 from . import ps_mesh_check
 from .ps_utils import get_addon_prefs as _ps_get_prefs
@@ -103,12 +94,13 @@ def _get_ps_icon_ids(*keys):
 #  UV Island utilities  (shared by UV Mesh Creator & Material from Seams)
 # ══════════════════════════════════════════════════════════════════════════════
 
-def get_uv_islands_from_bm(bm, uv_layer):
+def get_uv_islands_from_bm(bm, uv_layer, faces=None, eps=1e-6):
     """
     Return a list of face groups, grouped by UV island.
-    Uses 3D face selection (BMLoopUV.select was removed in Blender 4.1+).
+    Uses 3D face selection (BMLoopUV.select was removed in Blender 4.1+)
+    unless an explicit list of faces is given.
     """
-    selected_faces = [f for f in bm.faces if f.select]
+    selected_faces = [f for f in bm.faces if f.select] if faces is None else list(faces)
     if not selected_faces:
         return []
 
@@ -141,7 +133,6 @@ def get_uv_islands_from_bm(bm, uv_layer):
             face_uv_cache[face] = cached
         return cached
 
-    EPS = 1e-6
     for face in selected_faces:
         fi = face_to_id[face]
         f_uvs = face_uvs(face)
@@ -152,7 +143,7 @@ def get_uv_islands_from_bm(bm, uv_layer):
                 a_uvs = face_uvs(adj_face)
                 shared = [v for v in edge.verts if v in f_uvs and v in a_uvs]
                 if shared and all(
-                    (f_uvs[v] - a_uvs[v]).length < EPS for v in shared
+                    (f_uvs[v] - a_uvs[v]).length < eps for v in shared
                 ):
                     union(fi, face_to_id[adj_face])
 
@@ -1210,71 +1201,120 @@ def edge_select_menu_draw(self, context):
 
 
 # ══════════════════════════════════════════════════════════════════════════════
-#  [8] LOOP REDUCER — controlled loop/segment resampling for tubes & profiles
-#      (vendored from Habdorn/HABD-Loop-Reducer, GPL-3.0-or-later)
+#  [8] UV SMOOTHING — smooth shading + sharp edges on UV island borders
+#      (ported from TexTools "Sharp edges from Islands", GPL-3.0-or-later)
 # ══════════════════════════════════════════════════════════════════════════════
 
-class HABD_LR_Properties(bpy.types.PropertyGroup):
-    """Scene-level options used by the Loop Reducer tool."""
+# Same tolerance Blender uses to decide whether two UV corners are connected
+UV_CONNECT_LIMIT = 1e-4
 
-    target_segments: IntProperty(
-        name="Target Segments",
-        description="Final number of radial segments or profile samples",
-        default=18, min=3, max=10_000,
-    )
-    current_segments: IntProperty(
-        name="Current Segments",
-        description="Number of valid longitudinal chains found in the selection",
-        default=0,
-    )
-    segments_to_remove: IntProperty(
-        name="Segment Difference",
-        description="Legacy current-minus-target segment difference",
-        default=0,
-    )
-    selection_compatible: BoolProperty(
-        name="Compatible",
-        description="Whether the selected chains are compatible with resampling",
+
+def _uv_edge_is_split(edge, uv_layer, faces):
+    """True if the faces (from `faces`) sharing this edge disagree on its UVs."""
+    loops = [loop for loop in edge.link_loops if loop.face in faces]
+    if len(loops) < 2:
+        return False
+
+    def uv_by_vert(loop):
+        return {l.vert: l[uv_layer].uv for l in (loop, loop.link_loop_next)}
+
+    first = uv_by_vert(loops[0])
+    for loop in loops[1:]:
+        other = uv_by_vert(loop)
+        if any((first[v] - other[v]).length >= UV_CONNECT_LIMIT for v in edge.verts):
+            return True
+    return False
+
+
+def _smooth_uv_islands_bm(bm, soft_self_border):
+    """
+    Shade all visible faces smooth and mark UV island borders as sharp.
+    Selection is left untouched. Returns the number of sharp edges.
+    """
+    uv_layer = bm.loops.layers.uv.verify()
+    faces = [f for f in bm.faces if not f.hide]
+    face_set = set(faces)
+    edges = {e for f in faces for e in f.edges}
+
+    for face in faces:
+        face.smooth = True
+    for edge in edges:
+        edge.smooth = not _uv_edge_is_split(edge, uv_layer, face_set)
+
+    # An island that has a UV seam to itself (e.g. the side of an unrolled
+    # cylinder) does not need a sharp edge there for normal map baking.
+    if soft_self_border:
+        island_of = {}
+        islands = get_uv_islands_from_bm(bm, uv_layer, faces, UV_CONNECT_LIMIT)
+        for index, island in enumerate(islands):
+            for face in island:
+                island_of[face] = index
+        for edge in edges:
+            ids = {island_of.get(f) for f in edge.link_faces}
+            if len(ids) == 1:
+                edge.smooth = True
+
+    return sum(1 for e in edges if not e.smooth)
+
+
+class UVSMOOTH_OT_from_islands(bpy.types.Operator):
+    bl_idname      = "uv.smoothing_from_islands"
+    bl_label       = "Sharp Edges from Islands"
+    bl_description = "Apply smooth normals and sharp edges to the UV island borders of the mesh"
+    bl_options     = {'REGISTER', 'UNDO'}
+
+    soft_self_border: BoolProperty(
+        name="Soften Own Border",
+        description="Do not sharpen UV borders from an island to itself",
         default=False,
     )
-    selection_status: StringProperty(
-        name="Status",
-        description="Result of the most recent segment detection",
-        default="No analysis performed",
-    )
-    geometry_mode: EnumProperty(
-        name="Geometry Mode",
-        description="Choose straight, curved, or profile resampling",
-        items=(
-            ("STRAIGHT", "Straight", "Resample a straight circular tube"),
-            ("CURVED", "Curved", "Analyze and resample a curved circular tube"),
-            ("PROFILE", "Profile", "Resample an open or closed profile by cumulative length"),
-        ),
-        default="STRAIGHT",
-    )
-    curve_analysis_valid: BoolProperty(name="Valid", default=False)
-    curve_level_count: IntProperty(name="Levels", default=0, min=0)
-    curve_path_length: FloatProperty(
-        name="Path Length", default=0.0, min=0.0, unit="LENGTH", precision=4,
-    )
-    curve_min_radius: FloatProperty(
-        name="Minimum Radius", default=0.0, min=0.0, unit="LENGTH", precision=4,
-    )
-    curve_max_radius: FloatProperty(
-        name="Maximum Radius", default=0.0, min=0.0, unit="LENGTH", precision=4,
-    )
-    curve_max_turn_angle: FloatProperty(
-        name="Maximum Turn Angle", default=0.0, min=0.0, max=3.141592653589793,
-        subtype="ANGLE", unit="ROTATION", precision=2,
-    )
-    curve_frame_continuity: BoolProperty(name="Frame Continuity", default=False)
-    curve_status: StringProperty(name="Status", default="No curved analysis performed")
-    profile_analysis_valid: BoolProperty(name="Valid Profile", default=False)
-    profile_type: StringProperty(name="Profile Type", default="UNKNOWN")
-    profile_level_count: IntProperty(name="Profile Levels", default=0, min=0)
-    profile_region_count: IntProperty(name="Profile Regions", default=0, min=0)
-    profile_sample_summary: StringProperty(name="Current Profile Samples", default="0")
-    profile_status: StringProperty(name="Profile Status", default="No profile analysis performed")
+
+    @classmethod
+    def poll(cls, context):
+        obj = context.active_object
+        return obj is not None and obj.type == 'MESH' and bool(obj.data.uv_layers)
+
+    def execute(self, context):
+        active = context.active_object
+        if active.mode == 'EDIT':
+            candidates = context.objects_in_mode_unique_data
+        else:
+            candidates = [active, *context.selected_objects]
+
+        # One entry per mesh datablock, so linked duplicates are processed once
+        targets = {}
+        for obj in candidates:
+            if obj.type == 'MESH' and obj.data.uv_layers:
+                targets.setdefault(obj.data, obj)
+
+        # Mesh data can only be written safely from Object or Edit Mode
+        prev_mode = active.mode
+        if prev_mode not in {'OBJECT', 'EDIT'}:
+            bpy.ops.object.mode_set(mode='OBJECT')
+
+        sharp_count = 0
+        for mesh, obj in targets.items():
+            if mesh.is_editmode:
+                bm = bmesh.from_edit_mesh(mesh)
+                sharp_count += _smooth_uv_islands_bm(bm, self.soft_self_border)
+                bmesh.update_edit_mesh(mesh, loop_triangles=False, destructive=False)
+            else:
+                bm = bmesh.new()
+                bm.from_mesh(mesh)
+                sharp_count += _smooth_uv_islands_bm(bm, self.soft_self_border)
+                bm.to_mesh(mesh)
+                bm.free()
+                mesh.update()
+
+            if mesh.has_custom_normals:
+                with context.temp_override(object=obj, active_object=obj):
+                    bpy.ops.mesh.customdata_custom_splitnormals_clear()
+
+        if prev_mode not in {'OBJECT', 'EDIT'}:
+            bpy.ops.object.mode_set(mode=prev_mode)
+
+        self.report({'INFO'}, f"{len(targets)} mesh(es): {sharp_count} sharp edge(s)")
+        return {'FINISHED'}
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1959,10 +1999,10 @@ class TOOLS_PT_edge_select(bpy.types.Panel):
         box.label(text="Selects alternating loops", icon='DOT')
 
 
-# ─── Sub-panel: Loop Reducer ───────────────────────────────────────────────────
-class TOOLS_PT_loop_reducer(bpy.types.Panel):
-    bl_label       = "Loop Reducer"
-    bl_idname      = "TOOLS_PT_loop_reducer"
+# ─── Sub-panel: UV Smoothing ───────────────────────────────────────────────────
+class TOOLS_PT_uv_smoothing(bpy.types.Panel):
+    bl_label       = "UV Smoothing"
+    bl_idname      = "TOOLS_PT_uv_smoothing"
     bl_space_type  = 'VIEW_3D'
     bl_region_type = 'UI'
     bl_category    = SIDEBAR_CATEGORY
@@ -1971,110 +2011,19 @@ class TOOLS_PT_loop_reducer(bpy.types.Panel):
     bl_order       = 6
 
     def draw(self, context):
-        layout = self.layout
-        settings = context.scene.habd_loop_reducer
+        _draw_uv_smoothing_ui(self.layout, context)
 
-        layout.prop(settings, "geometry_mode", text="Geometry Mode")
 
-        if settings.geometry_mode == "PROFILE":
-            analyze_row = layout.row()
-            analyze_row.enabled = is_valid_edit_mesh_context(context)
-            analyze_row.operator("mesh.habd_analyze_profile", text="Analyze Profile")
+def _draw_uv_smoothing_ui(layout, context):
+    col = layout.column(align=True)
+    col.scale_y = 1.3
+    col.operator("uv.smoothing_from_islands", text="UV Smoothing", icon='MOD_SMOOTH')
 
-            box = layout.box()
-            box.label(text="Profile Analysis")
-            box.label(text=f"Type: {settings.profile_type.title()}")
-            if settings.profile_region_count:
-                box.label(text=f"Regions: {settings.profile_region_count}")
-            box.label(text=f"Levels: {settings.profile_level_count}")
-            current_samples = (
-                settings.profile_sample_summary
-                if settings.profile_region_count
-                else str(settings.current_segments)
-            )
-            box.label(text=f"Current Samples: {current_samples}")
-            box.prop(settings, "target_segments", text="Target Samples")
-            if settings.current_segments:
-                change = settings.target_segments - settings.current_segments
-                box.label(text=f"Change per Region: {change:+d}")
-            elif settings.profile_region_count:
-                box.label(text="Change per Region: Mixed")
-            box.label(text=f"Status: {settings.profile_status}")
-
-            profile_ready = (
-                settings.profile_analysis_valid
-                and settings.target_segments >= 3
-                and settings.target_segments != settings.current_segments
-            )
-            guidance = layout.column()
-            guidance.alert = not profile_ready
-            if profile_ready:
-                guidance.label(text="Profile resample ready")
-            elif settings.profile_analysis_valid:
-                guidance.label(text="Target already matches current samples")
-            else:
-                guidance.label(text="Analyze the profile before applying")
-            op_row = layout.row()
-            op_row.enabled = is_valid_edit_mesh_context(context) and profile_ready
-            op_row.operator("mesh.habd_reduce_loops", text="Apply Segments")
-
-        elif settings.geometry_mode == "CURVED":
-            analyze_row = layout.row()
-            analyze_row.enabled = is_valid_edit_mesh_context(context)
-            analyze_row.operator("mesh.habd_analyze_curved_tube", text="Analyze Curved Tube")
-
-            box = layout.box()
-            box.label(text="Curved Analysis")
-            box.label(text=f"Status: {settings.curve_status}")
-            box.label(text=f"Levels: {settings.curve_level_count}")
-            box.label(text=f"Current Segments: {settings.current_segments}")
-            box.prop(settings, "target_segments", text="Target Segments")
-            box.prop(settings, "curve_path_length", text="Path Length")
-            box.prop(settings, "curve_min_radius", text="Minimum Radius")
-            box.prop(settings, "curve_max_radius", text="Maximum Radius")
-            box.prop(settings, "curve_max_turn_angle", text="Maximum Turn Angle")
-            continuity = "Yes" if settings.curve_frame_continuity else "No"
-            box.label(text=f"Frame Continuity: {continuity}")
-
-            resample_ready = (
-                settings.curve_analysis_valid
-                and settings.target_segments >= 3
-                and settings.target_segments != settings.current_segments
-            )
-            guidance = layout.column()
-            guidance.alert = not resample_ready
-            if resample_ready:
-                change = settings.target_segments - settings.current_segments
-                guidance.label(text=f"Curved resample ready ({change:+d})")
-            elif settings.curve_analysis_valid:
-                guidance.label(text="Target already matches current segments")
-            else:
-                guidance.label(text="Analyze the curved tube before applying")
-            op_row = layout.row()
-            op_row.enabled = is_valid_edit_mesh_context(context) and resample_ready
-            op_row.operator("mesh.habd_reduce_loops", text="Apply Segments")
-
-        else:
-            detect_row = layout.row()
-            detect_row.enabled = is_valid_edit_mesh_context(context)
-            detect_row.operator("mesh.habd_detect_segments", text="Detect Segments")
-
-            results = layout.column(align=True)
-            results.label(text=f"Current Segments: {settings.current_segments}")
-            results.prop(settings, "target_segments", text="Target Segments")
-            change = settings.target_segments - settings.current_segments
-            results.label(text=f"Change: {change:+d}")
-            compatible_text = "Yes" if settings.selection_compatible else "No"
-            results.label(text=f"Compatible: {compatible_text}")
-            results.label(text=f"Status: {settings.selection_status}")
-
-            op_row = layout.row()
-            op_row.enabled = (
-                is_valid_edit_mesh_context(context)
-                and settings.selection_compatible
-                and settings.target_segments != settings.current_segments
-            )
-            op_row.operator("mesh.habd_reduce_loops", text="Apply Segments")
+    obj = context.active_object
+    if not obj or obj.type != 'MESH':
+        layout.label(text="Select a Mesh Object", icon='INFO')
+    elif not obj.data.uv_layers:
+        layout.label(text="Object has no UV map", icon='ERROR')
 
 
 # ─── Sub-panel: Delete Half & Mirror Selected ──────────────────────────────────
@@ -2146,7 +2095,7 @@ SUBPANEL_ORDER_INFO = [
     ("lattice",   "Quick Lattice",           TOOLS_PT_lattice),
     ("pivot",     "Pivot Tools",             TOOLS_PT_pivot),
     ("edgeselect", "Edge Selection Tools",   TOOLS_PT_edge_select),
-    ("loopreducer", "Loop Reducer",          TOOLS_PT_loop_reducer),
+    ("uvsmoothing", "UV Smoothing",          TOOLS_PT_uv_smoothing),
     ("deletehalf", "Delete Half & Mirror",   TOOLS_PT_delete_half),
     ("holemaker",  "Hole Maker",             TOOLS_PT_hole_maker),
     ("thread",     "Add Thread",             TOOLS_PT_thread),
@@ -2402,6 +2351,8 @@ class UVMESH_PT_panel_uv(bpy.types.Panel):
             col.operator("uv.uvmesh_create", icon_value=icon_id)
         else:
             col.operator("uv.uvmesh_create", icon='UV_DATA')
+        layout.separator()
+        _draw_uv_smoothing_ui(layout, context)
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -2411,7 +2362,6 @@ class UVMESH_PT_panel_uv(bpy.types.Panel):
 classes = [
     # Property groups — must be registered before Operators & Panels
     UVSEAM_PG_settings,
-    HABD_LR_Properties,
     PS_PG_settings,
     TOOLS_PG_edge_select_settings,
 
@@ -2440,11 +2390,8 @@ classes = [
     # Operators — Edge Selection Tools
     MESH_OT_edge_ring_checker_loops,
 
-    # Operators — Loop Reducer
-    HABD_OT_detect_segments,
-    HABD_OT_analyze_curved_tube,
-    HABD_OT_analyze_profile,
-    HABD_OT_reduce_loops,
+    # Operators — UV Smoothing
+    UVSMOOTH_OT_from_islands,
 
     # Operators & Gizmos — Poly Source (Polycount counters + Check Objects)
     MESH_OT_ps_select_polygons,
@@ -2481,7 +2428,7 @@ classes = [
     TOOLS_PT_lattice,
     TOOLS_PT_pivot,
     TOOLS_PT_edge_select,
-    TOOLS_PT_loop_reducer,
+    TOOLS_PT_uv_smoothing,
     TOOLS_PT_delete_half,
     TOOLS_PT_hole_maker,
     TOOLS_PT_thread,
@@ -2513,7 +2460,6 @@ def register():
         bpy.utils.register_class(cls)
 
     bpy.types.Scene.uvseam_settings = bpy.props.PointerProperty(type=UVSEAM_PG_settings)
-    bpy.types.Scene.habd_loop_reducer = bpy.props.PointerProperty(type=HABD_LR_Properties)
     bpy.types.Scene.poly_source = bpy.props.PointerProperty(type=PS_PG_settings)
     bpy.types.Scene.edge_select_tools = bpy.props.PointerProperty(type=TOOLS_PG_edge_select_settings)
     bpy.types.Scene.thread_settings = bpy.props.PointerProperty(
@@ -2578,8 +2524,6 @@ def unregister():
 
     if hasattr(bpy.types.Scene, "uvseam_settings"):
         del bpy.types.Scene.uvseam_settings
-    if hasattr(bpy.types.Scene, "habd_loop_reducer"):
-        del bpy.types.Scene.habd_loop_reducer
     if hasattr(bpy.types.Scene, "poly_source"):
         del bpy.types.Scene.poly_source
     if hasattr(bpy.types.Scene, "edge_select_tools"):

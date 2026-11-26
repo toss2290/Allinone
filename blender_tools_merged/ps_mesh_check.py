@@ -3,8 +3,8 @@ and the Facet Ratio (Blender vs Unreal Engine) estimate.
 
 Vendored from ilumetric/Poly_Source (https://github.com/ilumetric/Poly_Source),
 licensed GNU GPL-3.0-or-later. Only the preferences-lookup import below was
-changed to match this package's module layout. See LOOP_REDUCER_LICENSE.txt-
-style attribution: full license text ships as POLY_SOURCE_LICENSE.txt.
+changed to match this package's module layout. Attribution is in
+POLY_SOURCE_LICENSE.txt; the full license text ships as GPL-3.0.txt.
 
 Additions made in this add-on (not part of upstream Poly Source):
   * Interior faces check (see ps_interior.py), inspired by Mesh Check GPU edition.

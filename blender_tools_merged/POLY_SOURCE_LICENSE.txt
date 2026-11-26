@@ -18,7 +18,7 @@ sync, edge decal, envira grid, wire-for-selected, cylinder optimizer, etc.)
 were intentionally left out.
 
 For the full text of the GNU General Public License v3.0, see
-LOOP_REDUCER_LICENSE.txt in this same directory (same license, bundled once).
+GPL-3.0.txt in this same directory (same license, bundled once).
 
 Additions made in this add-on
 -----------------------------
