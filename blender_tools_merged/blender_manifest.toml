@@ -2,8 +2,8 @@ schema_version = "1.0.0"
 
 id      = "blender_tools_merged"
 name    = "All-in-One 3D Tools"
-version = "1.17.1"
-tagline = "Wireframe, UV Mesh, Lattice, UV Smoothing, Thread, Hole Maker"
+version = "1.18.0"
+tagline = "Wireframe, UV Mesh, Lattice, UV Smoothing, Geo Checks, Thread, Hole Maker"
 
 maintainer = "Custom"
 type       = "add-on"
@@ -22,6 +22,9 @@ license = ["SPDX:GPL-3.0-or-later"]
 # The Interior Faces check of the Check Objects overlay is inspired by
 # Mesh Check GPU edition by Jeremy Legigan (Pistiwique), GPL-3.0-or-later,
 # and reimplemented on bmesh — see POLY_SOURCE_LICENSE.txt
+
+# Geo checks (T-vertices, concave faces, shading artifacts, Full Scan): original
+# bmesh implementations written for this add-on (see geo_checks.py).
 
 # Hole Maker: the idea (holes with optional countersink at selected vertices) comes
 # from the add-on "Hole Maker" by Tiemen Blankert; the code here is a new

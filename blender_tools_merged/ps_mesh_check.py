@@ -8,6 +8,8 @@ POLY_SOURCE_LICENSE.txt; the full license text ships as GPL-3.0.txt.
 
 Additions made in this add-on (not part of upstream Poly Source):
   * Interior faces check (see ps_interior.py), inspired by Mesh Check GPU edition.
+  * T-vertices, concave faces and shading artifacts (see geo_checks.py), plus a
+    one-click full scan.
   * "Show Hidden": a second, fainter draw pass for what lies behind the mesh.
   * Configurable polygon limit, and a count of the objects skipped because of it.
 """
@@ -22,7 +24,7 @@ from gpu_extras.batch import batch_for_shader
 from mathutils.geometry import tessellate_polygon
 from bpy.types import Gizmo, GizmoGroup, Operator
 from gpu import state
-from . import ps_analysis, ps_interior
+from . import ps_analysis, ps_interior, geo_checks
 from .ps_utils import get_addon_prefs
 
 
@@ -143,6 +145,10 @@ e_non_co = []
 elongated_tris_co = []
 interior_co = []
 interior_indices = []
+concave_co = []
+concave_indices = []
+shading_co = []
+tvert_co = []
 
 # unified данные для точек (per-vertex цвета)
 point_pos = []
@@ -162,6 +168,9 @@ _batch_non_manifold = None
 _batch_elongated = None
 _batch_points = None
 _batch_interior = None
+_batch_concave = None
+_batch_shading = None
+_batch_tverts = None
 
 # Distance (world units) the hidden pass is pulled towards the camera, so the
 # highlights lying on the visible surface fail its depth test instead of
@@ -179,6 +188,11 @@ ngone_count = 0
 custom_faces_count = 0
 non_manifold_count = 0
 interior_count = 0
+tvert_count = 0
+concave_count = 0
+shading_smooth_count = 0
+shading_seam_count = 0
+shading_flipped_count = 0
 # selected meshes left out because they exceed the polygon limit
 skipped_objects = 0
 
@@ -210,6 +224,7 @@ def _rebuild_batches():
     """
     global _batch_ngone, _batch_tris, _batch_custom
     global _batch_non_manifold, _batch_elongated, _batch_points, _batch_interior
+    global _batch_concave, _batch_shading, _batch_tverts
 
     if shader is None:  # --background: нет GPU
         return
@@ -217,6 +232,10 @@ def _rebuild_batches():
     _batch_interior = (
         batch_for_shader(shader, 'TRIS', {"pos": interior_co}, indices=interior_indices)
         if len(interior_co) else None
+    )
+    _batch_concave = (
+        batch_for_shader(shader, 'TRIS', {"pos": concave_co}, indices=concave_indices)
+        if len(concave_co) else None
     )
     _batch_ngone = _make_batch(shader, 'TRIS', {"pos": ngone_co}) if len(ngone_co) else None
     _batch_tris = _make_batch(shader, 'TRIS', {"pos": tris_co}) if len(tris_co) else None
@@ -233,6 +252,11 @@ def _rebuild_batches():
         _make_batch(_line_batch_shader, 'LINES', {"pos": elongated_tris_co})
         if len(elongated_tris_co) else None
     )
+    _batch_shading = (
+        _make_batch(_line_batch_shader, 'LINES', {"pos": shading_co}) if len(shading_co) else None
+    )
+    # T-vertices are single points: drawn with the plain shader, in their own colour
+    _batch_tverts = _make_batch(shader, 'POINTS', {"pos": tvert_co}) if len(tvert_co) else None
 
     if len(point_pos):
         if point_shader:
@@ -349,6 +373,10 @@ def _draw_pass(context, props, settings, fade, cull):
         shader.uniform_float("color", _faded(props.ps_interior_col, fade))
         _batch_interior.draw(shader)
 
+    if settings.concave_faces and _batch_concave:
+        shader.uniform_float("color", _faded(props.ps_concave_col, fade))
+        _batch_concave.draw(shader)
+
     # --- рёбра (LINES) ---
     if line_shader:
         line_shader.bind()
@@ -369,6 +397,16 @@ def _draw_pass(context, props, settings, fade, cull):
     if settings.elongated_tris and _batch_elongated:
         _ls.uniform_float("color", _faded(props.ps_elongated_tris_col, fade))
         _batch_elongated.draw(_ls)
+
+    if settings.shading_check and _batch_shading:
+        _ls.uniform_float("color", _faded(props.ps_shading_col, fade))
+        _batch_shading.draw(_ls)
+
+    if settings.t_verts and _batch_tverts:
+        state.point_size_set(props.ps_point_width)
+        shader.bind()
+        shader.uniform_float("color", _faded(props.ps_tvert_col, fade))
+        _batch_tverts.draw(shader)
 
     # --- вершины (POINTS) — единый draw call с per-vertex цветами ---
     if _batch_points:
@@ -615,6 +653,8 @@ class PS_GGT_check_group(GizmoGroup):
     def refresh(self, context):
         global ngone_co, tris_co, custom_co
         global e_non_co, elongated_tris_co, interior_co, interior_indices
+        global concave_co, concave_indices, shading_co, tvert_co
+        global tvert_count, concave_count, shading_smooth_count, shading_seam_count, shading_flipped_count
         global point_pos, point_col1, point_col2
         global v_alone_count, v_bound_count, e_pole_count, n_pole_count, f_pole_count, v_inline_count
         global ngone_count, custom_faces_count, non_manifold_count, interior_count
@@ -625,6 +665,11 @@ class PS_GGT_check_group(GizmoGroup):
         interior_co = []
         interior_indices = []
         interior_count = 0
+        concave_co = []
+        concave_indices = []
+        shading_co = tvert_co = _NO_COORDS
+        tvert_count = concave_count = 0
+        shading_smooth_count = shading_seam_count = shading_flipped_count = 0
         skipped_objects = 0
         ngone_co = tris_co = custom_co = e_non_co = elongated_tris_co = _NO_COORDS
         point_pos, point_col1, point_col2 = _NO_COORDS, _NO_COLORS, _NO_COLORS
@@ -652,6 +697,9 @@ class PS_GGT_check_group(GizmoGroup):
         hidden_bias = (max(max(obj.dimensions) for obj in objs) or 1.0) * 5e-4
 
         opts = _options(settings, prefs)
+        geo_on = settings.t_verts or settings.concave_faces or settings.shading_check
+        need_bm = settings.interior_faces or geo_on
+        geo_tverts, geo_shading = [], []
 
         parts = []
         for obj in objs:
@@ -663,6 +711,8 @@ class PS_GGT_check_group(GizmoGroup):
                 result = _analyze_bmesh(bm, matrix, opts)
                 if settings.interior_faces:
                     PS_GGT_check_group._interior(bm, matrix)
+                if geo_on:
+                    PS_GGT_check_group._geo(bm, matrix, settings, geo_tverts, geo_shading)
                 parts.append(result)
                 continue
 
@@ -674,7 +724,7 @@ class PS_GGT_check_group(GizmoGroup):
             except Exception as exc:  # never lose the overlay over the fast path
                 print("Poly Source: numpy analysis failed, using bmesh:", exc)
             bm = None
-            if result is None or settings.interior_faces:
+            if result is None or need_bm:
                 bm = bmesh.new()
                 bm.from_mesh(mesh_data)
                 bm.verts.ensure_lookup_table()
@@ -684,6 +734,8 @@ class PS_GGT_check_group(GizmoGroup):
                 result = _analyze_bmesh(bm, matrix, opts)
             if settings.interior_faces:
                 PS_GGT_check_group._interior(bm, matrix)
+            if geo_on:
+                PS_GGT_check_group._geo(bm, matrix, settings, geo_tverts, geo_shading)
             if bm is not None:
                 bm.free()
             parts.append(result)
@@ -718,6 +770,11 @@ class PS_GGT_check_group(GizmoGroup):
         ratio_tris = total("tris_n")
         ratio_render_verts = total("render_verts")
 
+        if geo_tverts:
+            tvert_co = np.array([tuple(p) for p in geo_tverts], np.float32).reshape(-1, 3)
+        if geo_shading:
+            shading_co = np.array([tuple(p) for p in geo_shading], np.float32).reshape(-1, 3)
+
         _rebuild_batches()
 
     @staticmethod
@@ -727,6 +784,30 @@ class PS_GGT_check_group(GizmoGroup):
         interior = ps_interior.find_interior_faces(bm)
         interior_count += len(interior)
         collect_face_triangles(interior, matrix, interior_co, interior_indices)
+
+    @staticmethod
+    def _geo(bm, matrix, settings, tvert_points, shading_points):
+        """T-vertices, concave faces and shading artifacts of one object,
+        added to the overlay's lists and counters."""
+        global tvert_count, concave_count
+        global shading_smooth_count, shading_seam_count, shading_flipped_count
+        if settings.t_verts:
+            verts = geo_checks.find_t_vertices(bm)
+            tvert_count += len(verts)
+            tvert_points.extend(matrix @ v.co for v in verts)
+        if settings.concave_faces:
+            faces = geo_checks.find_concave_faces(bm)
+            concave_count += len(faces)
+            collect_face_triangles(faces, matrix, concave_co, concave_indices)
+        if settings.shading_check:
+            found = geo_checks.find_shading_issues(bm, settings.shading_angle)
+            shading_smooth_count += len(found["smooth_hard"])
+            shading_seam_count += len(found["hard_no_seam"])
+            shading_flipped_count += len(found["flipped"])
+            for edges in found.values():
+                for e in edges:
+                    shading_points.append(matrix @ e.verts[0].co)
+                    shading_points.append(matrix @ e.verts[1].co)
 
     def draw_prepare(self, context):
         global UPDATE

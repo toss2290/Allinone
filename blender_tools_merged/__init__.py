@@ -22,6 +22,8 @@ Merged from 7 tools:
      Hole Maker của Tiemen Blankert, code viết lại trên bmesh)
  11. Add Thread (tạo ren xoắn ốc từ vùng chọn mặt quad hình trụ; ý tưởng từ
      MACHIN3tools, code viết lại)
+ 12. Geo checks in Check Objects: T-vertices, concave faces, shading artifacts
+     and a one-click Full Scan of every bake-risk check
 Sub-panel order is customizable in Add-on Preferences.
 Compatible with: Blender 5.1+
 """
@@ -29,7 +31,7 @@ Compatible with: Blender 5.1+
 bl_info = {
     "name": "All-in-One Tools",
     "author": "All-in-One Tools",
-    "version": (1, 17, 1),
+    "version": (1, 18, 0),
     "blender": (5, 1, 0),
     "location": "View3D > Sidebar > All-in-One Tools  |  UV Editor > Sidebar > UV Mesh  |  "
                 "Object > Transform menu (Pivot Tools)  |  Edit Mode > Edge menu (Edge Selection Tools)  |  "
@@ -1447,6 +1449,29 @@ class PS_PG_settings(bpy.types.PropertyGroup):
         ),
         default=False, update=_update_check,
     )
+    t_verts: BoolProperty(
+        name="T-Vertices",
+        description="Highlight vertices that lie on the inside of an edge they are not connected to (cracks in the surface)",
+        default=False, update=_update_check,
+    )
+    concave_faces: BoolProperty(
+        name="Concave",
+        description="Highlight quads and n-gons with a reflex corner",
+        default=False, update=_update_check,
+    )
+    shading_check: BoolProperty(
+        name="Shading",
+        description=(
+            "Highlight edges that cause shading or baking artifacts: smooth edges across a "
+            "sharp bend, hard edges that are not UV seams, and flipped normals"
+        ),
+        default=False, update=_update_check,
+    )
+    shading_angle: FloatProperty(
+        name="Smooth Angle Limit",
+        description="Smooth-shaded edges whose faces meet at more than this angle are flagged",
+        min=0.0, max=3.141592653589793, default=1.0471975511965976, subtype='ANGLE', update=_update_check,
+    )
     show_hidden: BoolProperty(
         name="Show Hidden",
         description=(
@@ -1465,6 +1490,52 @@ class PS_PG_settings(bpy.types.PropertyGroup):
         ),
         default=False, update=_update_check,
     )
+
+
+class MESH_OT_ps_geo_scan(bpy.types.Operator):
+    bl_idname      = "mesh.ps_geo_scan"
+    bl_label       = "Full Scan"
+    bl_description = (
+        "Turn on every geometry check (N-gons, non-manifold, T-vertices, concave faces, "
+        "long thin triangles, interior faces, shading artifacts) for the selected meshes "
+        "and report what was found"
+    )
+    bl_options     = {'REGISTER'}
+
+    @classmethod
+    def poll(cls, context):
+        return any(o.type == 'MESH' for o in context.selected_objects)
+
+    def execute(self, context):
+        s = context.scene.poly_source
+        for name in ("v_alone", "non_manifold_check", "ngone", "elongated_tris", "interior_faces",
+                     "t_verts", "concave_faces", "shading_check", "show_hidden"):
+            setattr(s, name, True)
+        s.show_check = True
+        ps_mesh_check.PS_GGT_check_group.refresh(None, context)
+        ps_mesh_check.UPDATE = False
+
+        found = (
+            ("N-gons", ps_mesh_check.ngone_count),
+            ("non-manifold edges", ps_mesh_check.non_manifold_count),
+            ("long thin tris", len(ps_mesh_check.elongated_tris_co) // 6),
+            ("isolated verts", ps_mesh_check.v_alone_count),
+            ("interior faces", ps_mesh_check.interior_count),
+            ("T-vertices", ps_mesh_check.tvert_count),
+            ("concave faces", ps_mesh_check.concave_count),
+            ("smooth over sharp angle", ps_mesh_check.shading_smooth_count),
+            ("hard edges without UV seam", ps_mesh_check.shading_seam_count),
+            ("flipped normals", ps_mesh_check.shading_flipped_count),
+        )
+        issues = [f"{n} {label}" for label, n in found if n]
+        if issues:
+            self.report({'WARNING'}, "Scan found: " + ", ".join(issues))
+        else:
+            self.report({'INFO'}, "Scan passed: no issues found")
+        for area in context.window.screen.areas if context.window else ():
+            if area.type == 'VIEW_3D':
+                area.tag_redraw()
+        return {'FINISHED'}
 
 
 class MESH_OT_ps_select_polygons(bpy.types.Operator):
@@ -1700,6 +1771,10 @@ class TOOLS_PT_ps_check(bpy.types.Panel):
             layout.label(text="Add-on preferences unavailable", icon='ERROR')
             return
 
+        scan = layout.row()
+        scan.scale_y = 1.6
+        scan.operator("mesh.ps_geo_scan", icon='VIEWZOOM')
+
         row = layout.row()
         col = row.column()
         col.scale_y = 1.5
@@ -1718,6 +1793,9 @@ class TOOLS_PT_ps_check(bpy.types.Panel):
         self._check_row(col, settings, prefs, "elongated_tris", "ps_elongated_tris_col")
         self._check_row(col, settings, prefs, "custom_count", "ps_custom_col")
         self._check_row(col, settings, prefs, "interior_faces", "ps_interior_col")
+        self._check_row(col, settings, prefs, "t_verts", "ps_tvert_col")
+        self._check_row(col, settings, prefs, "concave_faces", "ps_concave_col")
+        self._check_row(col, settings, prefs, "shading_check", "ps_shading_col")
 
         ratio_row = col.row(align=True)
         ratio_row.prop(settings, "facet_ratio", toggle=True)
@@ -1729,12 +1807,15 @@ class TOOLS_PT_ps_check(bpy.types.Panel):
             layout.prop(settings, "elongated_aspect_ratio")
         if settings.custom_count:
             layout.prop(settings, "custom_count_verts")
+        if settings.shading_check:
+            layout.prop(settings, "shading_angle")
 
         any_active = any([
             settings.v_alone, settings.v_bound, settings.e_pole,
             settings.n_pole, settings.f_pole, settings.v_inline, settings.tris,
             settings.ngone, settings.non_manifold_check, settings.custom_count,
-            settings.interior_faces,
+            settings.interior_faces, settings.t_verts, settings.concave_faces,
+            settings.shading_check,
         ])
         if any_active:
             box = layout.box()
@@ -1762,6 +1843,14 @@ class TOOLS_PT_ps_check(bpy.types.Panel):
                 box.label(text="Custom: " + str(ps_mesh_check.custom_faces_count))
             if settings.interior_faces:
                 box.label(text="Interior Faces: " + str(ps_mesh_check.interior_count))
+            if settings.t_verts:
+                box.label(text="T-Vertices: " + str(ps_mesh_check.tvert_count))
+            if settings.concave_faces:
+                box.label(text="Concave Faces: " + str(ps_mesh_check.concave_count))
+            if settings.shading_check:
+                box.label(text="Smooth over sharp angle: " + str(ps_mesh_check.shading_smooth_count))
+                box.label(text="Hard edge, no UV seam: " + str(ps_mesh_check.shading_seam_count))
+                box.label(text="Flipped normals: " + str(ps_mesh_check.shading_flipped_count))
 
         if settings.facet_ratio:
             box = layout.box()
@@ -2283,6 +2372,15 @@ class TOOLS_AddonPreferences(bpy.types.AddonPreferences):
     ps_interior_col: FloatVectorProperty(
         name="Interior Faces", subtype='COLOR', default=(0.9, 0.1, 0.9, 0.6), size=4, min=0.0, max=1.0,
     )
+    ps_tvert_col: FloatVectorProperty(
+        name="T-Vertices", subtype='COLOR', default=(1.0, 0.25, 0.0, 1.0), size=4, min=0.0, max=1.0,
+    )
+    ps_concave_col: FloatVectorProperty(
+        name="Concave Faces", subtype='COLOR', default=(0.1, 0.9, 0.7, 0.55), size=4, min=0.0, max=1.0,
+    )
+    ps_shading_col: FloatVectorProperty(
+        name="Shading Artifacts", subtype='COLOR', default=(1.0, 0.8, 0.0, 0.9), size=4, min=0.0, max=1.0,
+    )
 
     def draw(self, context):
         layout = self.layout
@@ -2328,12 +2426,14 @@ class TOOLS_AddonPreferences(bpy.types.AddonPreferences):
         col.prop(self, "ps_n_pole_col")
         col.prop(self, "ps_e_pole_col")
         col.prop(self, "ps_f_pole_col")
+        col.prop(self, "ps_tvert_col")
 
         box.separator(factor=0.5)
         box.label(text="Edge Colors:")
         col = box.column(align=True)
         col.prop(self, "ps_non_manifold_color")
         col.prop(self, "ps_elongated_tris_col")
+        col.prop(self, "ps_shading_col")
 
         box.separator(factor=0.5)
         box.label(text="Face Colors:")
@@ -2342,6 +2442,7 @@ class TOOLS_AddonPreferences(bpy.types.AddonPreferences):
         col.prop(self, "ps_ngone_col")
         col.prop(self, "ps_custom_col")
         col.prop(self, "ps_interior_col")
+        col.prop(self, "ps_concave_col")
 
 
 def _init_panel_order():
@@ -2425,6 +2526,7 @@ classes = [
 
     # Operators & Gizmos — Poly Source (Polycount counters + Check Objects)
     MESH_OT_ps_select_polygons,
+    MESH_OT_ps_geo_scan,
     ps_mesh_check.PS_OT_facet_info,
     ps_mesh_check.PS_GT_check,
     ps_mesh_check.PS_GGT_check_group,
