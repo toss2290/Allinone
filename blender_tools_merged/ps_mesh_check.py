@@ -147,6 +147,9 @@ interior_co = []
 interior_indices = []
 concave_co = []
 concave_indices = []
+cylinder_co = []
+cylinder_indices = []
+cylinder_records = []
 shading_co = []
 tvert_co = []
 
@@ -169,6 +172,7 @@ _batch_elongated = None
 _batch_points = None
 _batch_interior = None
 _batch_concave = None
+_batch_cylinder = None
 _batch_shading = None
 _batch_tverts = None
 
@@ -190,6 +194,9 @@ non_manifold_count = 0
 interior_count = 0
 tvert_count = 0
 concave_count = 0
+cylinder_count = 0
+cylinder_div4_count = 0
+cylinder_density_count = 0
 shading_smooth_count = 0
 shading_seam_count = 0
 shading_flipped_count = 0
@@ -224,7 +231,7 @@ def _rebuild_batches():
     """
     global _batch_ngone, _batch_tris, _batch_custom
     global _batch_non_manifold, _batch_elongated, _batch_points, _batch_interior
-    global _batch_concave, _batch_shading, _batch_tverts
+    global _batch_concave, _batch_shading, _batch_tverts, _batch_cylinder
 
     if shader is None:  # --background: нет GPU
         return
@@ -236,6 +243,10 @@ def _rebuild_batches():
     _batch_concave = (
         batch_for_shader(shader, 'TRIS', {"pos": concave_co}, indices=concave_indices)
         if len(concave_co) else None
+    )
+    _batch_cylinder = (
+        batch_for_shader(shader, 'TRIS', {"pos": cylinder_co}, indices=cylinder_indices)
+        if len(cylinder_co) else None
     )
     _batch_ngone = _make_batch(shader, 'TRIS', {"pos": ngone_co}) if len(ngone_co) else None
     _batch_tris = _make_batch(shader, 'TRIS', {"pos": tris_co}) if len(tris_co) else None
@@ -376,6 +387,10 @@ def _draw_pass(context, props, settings, fade, cull):
     if settings.concave_faces and _batch_concave:
         shader.uniform_float("color", _faded(props.ps_concave_col, fade))
         _batch_concave.draw(shader)
+
+    if settings.cylinder_check and _batch_cylinder:
+        shader.uniform_float("color", _faded(props.ps_cylinder_col, fade))
+        _batch_cylinder.draw(shader)
 
     # --- рёбра (LINES) ---
     if line_shader:
@@ -654,6 +669,8 @@ class PS_GGT_check_group(GizmoGroup):
         global ngone_co, tris_co, custom_co
         global e_non_co, elongated_tris_co, interior_co, interior_indices
         global concave_co, concave_indices, shading_co, tvert_co
+        global cylinder_co, cylinder_indices, cylinder_records
+        global cylinder_count, cylinder_div4_count, cylinder_density_count
         global tvert_count, concave_count, shading_smooth_count, shading_seam_count, shading_flipped_count
         global point_pos, point_col1, point_col2
         global v_alone_count, v_bound_count, e_pole_count, n_pole_count, f_pole_count, v_inline_count
@@ -667,6 +684,10 @@ class PS_GGT_check_group(GizmoGroup):
         interior_count = 0
         concave_co = []
         concave_indices = []
+        cylinder_co = []
+        cylinder_indices = []
+        cylinder_records = []
+        cylinder_count = cylinder_div4_count = cylinder_density_count = 0
         shading_co = tvert_co = _NO_COORDS
         tvert_count = concave_count = 0
         shading_smooth_count = shading_seam_count = shading_flipped_count = 0
@@ -697,7 +718,8 @@ class PS_GGT_check_group(GizmoGroup):
         hidden_bias = (max(max(obj.dimensions) for obj in objs) or 1.0) * 5e-4
 
         opts = _options(settings, prefs)
-        geo_on = settings.t_verts or settings.concave_faces or settings.shading_check
+        geo_on = (settings.t_verts or settings.concave_faces or settings.shading_check
+                  or settings.cylinder_check)
         need_bm = settings.interior_faces or geo_on
         geo_tverts, geo_shading = [], []
 
@@ -770,6 +792,8 @@ class PS_GGT_check_group(GizmoGroup):
         ratio_tris = total("tris_n")
         ratio_render_verts = total("render_verts")
 
+        PS_GGT_check_group._judge_cylinders()
+
         if geo_tverts:
             tvert_co = np.array([tuple(p) for p in geo_tverts], np.float32).reshape(-1, 3)
         if geo_shading:
@@ -786,6 +810,25 @@ class PS_GGT_check_group(GizmoGroup):
         collect_face_triangles(interior, matrix, interior_co, interior_indices)
 
     @staticmethod
+    def _judge_cylinders():
+        """Flag cylinders whose segment count is not divisible by four, or that
+        have fewer segments than a clearly smaller one (a bigger diameter needs
+        at least as many). Runs once all checked objects have been read."""
+        global cylinder_count, cylinder_div4_count, cylinder_density_count
+        cylinder_count = len(cylinder_records)
+        for diameter, segments, coords, indices in cylinder_records:
+            bad_div = segments % 4 != 0
+            bad_density = any(
+                d2 * 1.25 < diameter and s2 > segments for d2, s2, _c, _i in cylinder_records
+            )
+            cylinder_div4_count += bad_div
+            cylinder_density_count += bad_density
+            if bad_div or bad_density:
+                base = len(cylinder_co)
+                cylinder_co.extend(coords)
+                cylinder_indices.extend((a + base, b + base, c + base) for a, b, c in indices)
+
+    @staticmethod
     def _geo(bm, matrix, settings, tvert_points, shading_points):
         """T-vertices, concave faces and shading artifacts of one object,
         added to the overlay's lists and counters."""
@@ -799,6 +842,11 @@ class PS_GGT_check_group(GizmoGroup):
             faces = geo_checks.find_concave_faces(bm)
             concave_count += len(faces)
             collect_face_triangles(faces, matrix, concave_co, concave_indices)
+        if settings.cylinder_check:
+            for cyl in geo_checks.find_cylinders(bm, matrix):
+                coords, indices = [], []
+                collect_face_triangles(cyl["faces"], matrix, coords, indices)
+                cylinder_records.append((cyl["diameter"], cyl["segments"], coords, indices))
         if settings.shading_check:
             found = geo_checks.find_shading_issues(bm, settings.shading_angle)
             shading_smooth_count += len(found["smooth_hard"])

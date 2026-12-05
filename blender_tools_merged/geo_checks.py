@@ -161,3 +161,82 @@ def find_shading_issues(bm, angle_limit):
               and not _uv_split(edge, uv_layer)):
             out["hard_no_seam"].append(edge)
     return out
+
+
+def find_cylinders(bm, matrix, max_bend=math.radians(75)):
+    """Cylindrical surfaces in the mesh, with their segment count and diameter.
+
+    Faces are grown into smooth regions (neighbours bending less than
+    ``max_bend``). A region is a cylinder when its normals are all
+    perpendicular to one axis, its vertices lie on one circle around that axis
+    and it goes (almost) all the way round, so caps, bevels and half-cut
+    tubes are not mistaken for one. Measured in world space through
+    ``matrix``. Returns dicts with ``faces``, ``segments`` and ``diameter``.
+    """
+    import numpy as np
+
+    world = {}
+    normals = {}
+    for face in bm.faces:
+        pts = [matrix @ v.co for v in face.verts]
+        nx, ny, nz = _face_normal(pts)
+        length = math.sqrt(nx * nx + ny * ny + nz * nz)
+        if length > 0.0:
+            normals[face] = (nx / length, ny / length, nz / length)
+    cos_limit = math.cos(max_bend)
+
+    seen = set()
+    out = []
+    for start in normals:
+        if start in seen:
+            continue
+        seen.add(start)
+        region = [start]
+        stack = [start]
+        while stack:
+            face = stack.pop()
+            n0 = normals[face]
+            for edge in face.edges:
+                for other in edge.link_faces:
+                    if other in seen or other not in normals:
+                        continue
+                    n1 = normals[other]
+                    if n0[0] * n1[0] + n0[1] * n1[1] + n0[2] * n1[2] >= cos_limit:
+                        seen.add(other)
+                        region.append(other)
+                        stack.append(other)
+        if len(region) < 3:
+            continue
+
+        n_arr = np.array([normals[f] for f in region])
+        weights, vectors = np.linalg.eigh(n_arr.T @ n_arr)
+        if weights[0] > 1e-3 * len(region) or weights[1] < 0.1 * len(region):
+            continue  # normals do not turn around a single axis
+        axis = vectors[:, 0]
+        u = vectors[:, 1]
+        w = np.cross(axis, u)
+
+        verts = {v for f in region for v in f.verts}
+        pts = np.array([tuple(matrix @ v.co) for v in verts])
+        xy = np.stack(((pts - pts.mean(axis=0)) @ u, (pts - pts.mean(axis=0)) @ w), axis=1)
+        a = np.column_stack((2 * xy[:, 0], 2 * xy[:, 1], np.ones(len(xy))))
+        sol, *_ = np.linalg.lstsq(a, (xy ** 2).sum(axis=1), rcond=None)
+        cx, cy = sol[0], sol[1]
+        radius_sq = sol[2] + cx * cx + cy * cy
+        if radius_sq <= 0.0:
+            continue
+        radius = math.sqrt(radius_sq)
+        dist = np.hypot(xy[:, 0] - cx, xy[:, 1] - cy)
+        if np.abs(dist - radius).max() > 0.03 * radius:
+            continue  # not a circle (cone, ellipse, ...)
+
+        angles = np.sort(np.arctan2(xy[:, 1] - cy, xy[:, 0] - cx))
+        gaps = np.append(np.diff(angles), angles[0] + 2 * math.pi - angles[-1])
+        if gaps.max() > math.radians(121):
+            continue  # only part of a circle
+        out.append({
+            "faces": region,
+            "segments": int((gaps > math.radians(1.0)).sum()),
+            "diameter": 2.0 * radius,
+        })
+    return out

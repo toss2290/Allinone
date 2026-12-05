@@ -22,8 +22,8 @@ Merged from 7 tools:
      Hole Maker của Tiemen Blankert, code viết lại trên bmesh)
  11. Add Thread (tạo ren xoắn ốc từ vùng chọn mặt quad hình trụ; ý tưởng từ
      MACHIN3tools, code viết lại)
- 12. Geo checks in Check Objects: T-vertices, concave faces, shading artifacts
-     and a one-click Full Scan of every bake-risk check
+ 12. Geo checks in Check Objects: T-vertices, concave faces, shading artifacts,
+     cylinder segment counts and a one-click Full Scan of every bake-risk check
 Sub-panel order is customizable in Add-on Preferences.
 Compatible with: Blender 5.1+
 """
@@ -31,7 +31,7 @@ Compatible with: Blender 5.1+
 bl_info = {
     "name": "All-in-One Tools",
     "author": "All-in-One Tools",
-    "version": (1, 18, 0),
+    "version": (1, 18, 1),
     "blender": (5, 1, 0),
     "location": "View3D > Sidebar > All-in-One Tools  |  UV Editor > Sidebar > UV Mesh  |  "
                 "Object > Transform menu (Pivot Tools)  |  Edit Mode > Edge menu (Edge Selection Tools)  |  "
@@ -1459,6 +1459,14 @@ class PS_PG_settings(bpy.types.PropertyGroup):
         description="Highlight quads and n-gons with a reflex corner",
         default=False, update=_update_check,
     )
+    cylinder_check: BoolProperty(
+        name="Cylinders",
+        description=(
+            "Find full cylinders and highlight those whose segment count is not divisible by four, "
+            "or is lower than a smaller cylinder's (segments should grow with the diameter)"
+        ),
+        default=False, update=_update_check,
+    )
     shading_check: BoolProperty(
         name="Shading",
         description=(
@@ -1497,7 +1505,7 @@ class MESH_OT_ps_geo_scan(bpy.types.Operator):
     bl_label       = "Full Scan"
     bl_description = (
         "Turn on every geometry check (N-gons, non-manifold, T-vertices, concave faces, "
-        "long thin triangles, interior faces, shading artifacts) for the selected meshes "
+        "long thin triangles, interior faces, shading artifacts, cylinder segments) for the selected meshes "
         "and report what was found"
     )
     bl_options     = {'REGISTER'}
@@ -1509,7 +1517,7 @@ class MESH_OT_ps_geo_scan(bpy.types.Operator):
     def execute(self, context):
         s = context.scene.poly_source
         for name in ("v_alone", "non_manifold_check", "ngone", "elongated_tris", "interior_faces",
-                     "t_verts", "concave_faces", "shading_check", "show_hidden"):
+                     "t_verts", "concave_faces", "shading_check", "cylinder_check", "show_hidden"):
             setattr(s, name, True)
         s.show_check = True
         ps_mesh_check.PS_GGT_check_group.refresh(None, context)
@@ -1523,6 +1531,8 @@ class MESH_OT_ps_geo_scan(bpy.types.Operator):
             ("interior faces", ps_mesh_check.interior_count),
             ("T-vertices", ps_mesh_check.tvert_count),
             ("concave faces", ps_mesh_check.concave_count),
+            ("cylinders not divisible by 4", ps_mesh_check.cylinder_div4_count),
+            ("cylinders with too few segments", ps_mesh_check.cylinder_density_count),
             ("smooth over sharp angle", ps_mesh_check.shading_smooth_count),
             ("hard edges without UV seam", ps_mesh_check.shading_seam_count),
             ("flipped normals", ps_mesh_check.shading_flipped_count),
@@ -1796,6 +1806,7 @@ class TOOLS_PT_ps_check(bpy.types.Panel):
         self._check_row(col, settings, prefs, "t_verts", "ps_tvert_col")
         self._check_row(col, settings, prefs, "concave_faces", "ps_concave_col")
         self._check_row(col, settings, prefs, "shading_check", "ps_shading_col")
+        self._check_row(col, settings, prefs, "cylinder_check", "ps_cylinder_col")
 
         ratio_row = col.row(align=True)
         ratio_row.prop(settings, "facet_ratio", toggle=True)
@@ -1815,7 +1826,7 @@ class TOOLS_PT_ps_check(bpy.types.Panel):
             settings.n_pole, settings.f_pole, settings.v_inline, settings.tris,
             settings.ngone, settings.non_manifold_check, settings.custom_count,
             settings.interior_faces, settings.t_verts, settings.concave_faces,
-            settings.shading_check,
+            settings.shading_check, settings.cylinder_check,
         ])
         if any_active:
             box = layout.box()
@@ -1851,6 +1862,10 @@ class TOOLS_PT_ps_check(bpy.types.Panel):
                 box.label(text="Smooth over sharp angle: " + str(ps_mesh_check.shading_smooth_count))
                 box.label(text="Hard edge, no UV seam: " + str(ps_mesh_check.shading_seam_count))
                 box.label(text="Flipped normals: " + str(ps_mesh_check.shading_flipped_count))
+            if settings.cylinder_check:
+                box.label(text="Cylinders found: " + str(ps_mesh_check.cylinder_count))
+                box.label(text="Segments not divisible by 4: " + str(ps_mesh_check.cylinder_div4_count))
+                box.label(text="Fewer segments than a smaller one: " + str(ps_mesh_check.cylinder_density_count))
 
         if settings.facet_ratio:
             box = layout.box()
@@ -2378,6 +2393,9 @@ class TOOLS_AddonPreferences(bpy.types.AddonPreferences):
     ps_concave_col: FloatVectorProperty(
         name="Concave Faces", subtype='COLOR', default=(0.1, 0.9, 0.7, 0.55), size=4, min=0.0, max=1.0,
     )
+    ps_cylinder_col: FloatVectorProperty(
+        name="Cylinder Segments", subtype='COLOR', default=(0.2, 0.6, 1.0, 0.6), size=4, min=0.0, max=1.0,
+    )
     ps_shading_col: FloatVectorProperty(
         name="Shading Artifacts", subtype='COLOR', default=(1.0, 0.8, 0.0, 0.9), size=4, min=0.0, max=1.0,
     )
@@ -2443,6 +2461,7 @@ class TOOLS_AddonPreferences(bpy.types.AddonPreferences):
         col.prop(self, "ps_custom_col")
         col.prop(self, "ps_interior_col")
         col.prop(self, "ps_concave_col")
+        col.prop(self, "ps_cylinder_col")
 
 
 def _init_panel_order():
